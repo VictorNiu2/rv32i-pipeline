@@ -1,0 +1,101 @@
+SIM    ?= icarus      # icarus | verilator
+RANDOM ?= 20
+TEST   ?= hazards
+
+RTL = rtl/rv_pkg.sv rtl/rv_alu.sv rtl/rv_regfile.sv rtl/rv_decoder.sv \
+      rtl/rv_forward_unit.sv rtl/rv_hazard_unit.sv rtl/rv_branch_unit.sv \
+      rtl/rv_core.sv rtl/rv_imem.sv rtl/rv_dmem.sv rtl/rv_soc.sv
+
+.PHONY: test regress lint wave clean
+
+# Directed tests + RANDOM random tests, each compared against the ISS
+test:
+	python3 sw/regress.py --sim $(strip $(SIM)) --random $(RANDOM)
+
+regress:
+	python3 sw/regress.py --sim verilator --random 500
+
+lint:
+	verilator --lint-only -Wall -Wno-UNUSEDSIGNAL -Wno-PINCONNECTEMPTY --top-module rv_soc $(RTL)
+
+# Run one directed test with waveform dump: make wave TEST=branches
+wave:
+	mkdir -p build/wave
+	python3 sw/rvasm.py tests/$(TEST).S -o build/wave/$(TEST).hex -l build/wave/$(TEST).lst
+	iverilog -g2012 -o build/wave/sim.vvp $(RTL) tb/tb_rv_soc.sv
+	cd build/wave && vvp -n sim.vvp +HEX=$(TEST).hex +TRACE=$(TEST).trace +VCD
+	@echo "waves: build/wave/wave.vcd   trace: build/wave/$(TEST).trace"
+
+clean:
+	rm -rf build
+
+# -----------------------------------------------------------------------------
+# UVM testbench (Verilator + UVM 1800.2, same setup as ~/eda/axi_lite_uvm)
+#
+#   make uvm                                  rv_random_test, seed 1
+#   make uvm UVM_TEST=rv_hazard_test SEED=7   any test, any seed
+#   make uvm UVM_TEST=rv_hex_test HEX_TEST=branches
+#   make uvm WAVES=1 VERBOSITY=UVM_HIGH       waves.fst + every retirement
+#   make uvm-regress NSEEDS=50                all tests x seeds + merged coverage
+# -----------------------------------------------------------------------------
+UVM_HOME   ?= $(HOME)/eda/uvm-verilator
+MACOS_SHIM ?= $(HOME)/eda/macos-shim
+BREW       := $(shell brew --prefix 2>/dev/null)
+
+UVM_TEST   ?= rv_random_test
+HEX_TEST   ?= hazards
+SEED       ?= 1
+VERBOSITY  ?= UVM_LOW
+WAVES      ?= 0
+NSEEDS     ?= 20
+
+UVM_TESTS  = rv_random_test rv_hazard_test rv_branch_test rv_mem_test
+HEX_TESTS  = $(basename $(notdir $(wildcard tests/*.S)))
+
+# GNU make (used by Verilator) cannot build in a directory whose path has spaces
+ifeq ($(words $(CURDIR)),1)
+UVM_OBJ    ?= build/uvm_obj
+else
+UVM_OBJ    ?= /tmp/rv5_uvm_obj_$(shell echo "$(CURDIR)" | shasum | cut -c1-8)
+endif
+UVM_SIM    = $(UVM_OBJ)/sim
+
+UVM_VFLAGS = --binary --timing --vpi --assert -j 0 \
+             --trace-fst --trace-structs \
+             --timescale 1ns/1ps \
+             -Wno-fatal -Wno-lint -Wno-style \
+             -CFLAGS "-Wno-unknown-warning-option -I$(MACOS_SHIM) -I$(BREW)/include" \
+             -LDFLAGS "-L$(BREW)/lib -llz4 -lz" \
+             +incdir+$(UVM_HOME)/src +incdir+uvm \
+             --top-module tb_top -Mdir $(UVM_OBJ) -o sim
+
+UVM_SRCS   = $(UVM_HOME)/src/uvm_pkg.sv $(UVM_HOME)/src/dpi/uvm_dpi.cc
+UVM_TB     = uvm/rv_if.sv uvm/rv_uvm_pkg.sv uvm/tb_top.sv
+
+UVM_RUNFLAGS = +UVM_TESTNAME=$(UVM_TEST) +UVM_VERBOSITY=$(VERBOSITY) +UVM_NO_RELNOTES \
+               +verilator+seed+$(SEED)
+ifeq ($(UVM_TEST),rv_hex_test)
+UVM_RUNFLAGS += +HEX=build/hex/$(HEX_TEST).hex
+endif
+ifeq ($(WAVES),1)
+UVM_RUNFLAGS += +WAVES
+endif
+
+.PHONY: uvm uvm-build uvm-regress uvm-cov hex
+
+uvm-build: $(UVM_SIM)
+$(UVM_SIM): $(RTL) $(wildcard uvm/*.sv)
+	verilator $(UVM_VFLAGS) $(UVM_SRCS) $(RTL) $(UVM_TB)
+
+hex:
+	@mkdir -p build/hex
+	@for t in $(HEX_TESTS); do python3 sw/rvasm.py tests/$$t.S -o build/hex/$$t.hex || exit 1; done
+
+uvm: $(UVM_SIM) hex
+	$(UVM_SIM) $(UVM_RUNFLAGS)
+
+uvm-regress: $(UVM_SIM) hex
+	SIM=$(UVM_SIM) scripts/uvm_regress.sh $(NSEEDS) "$(UVM_TESTS)" "$(HEX_TESTS)"
+
+uvm-cov:
+	python3 scripts/cov_merge.py cov/*.cov
