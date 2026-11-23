@@ -120,3 +120,52 @@ uvm-regress: $(UVM_SIM) hex
 
 uvm-cov:
 	python3 scripts/cov_merge.py cov/*.cov
+
+# -----------------------------------------------------------------------------
+# FPGA synthesis: Lattice ECP5 with Yosys (slang SystemVerilog front end) and
+# nextpnr, from YosysHQ OSS CAD Suite. Synthesizes rv_core alone (memories are
+# RAM blocks outside the core).
+#
+#   make syn                     synthesize, print cell counts
+#   make pnr                     place and route over PNR_SEEDS seeds, print Fmax
+#   make gatesim                 simulate the ECP5 netlist against the ISS
+#   make pnr FREQ=60 ECP5_DEV=85k
+# -----------------------------------------------------------------------------
+OSS_CAD    ?= $(HOME)/eda/oss-cad-suite
+YOSYS      ?= $(OSS_CAD)/bin/yosys
+NEXTPNR    ?= $(OSS_CAD)/bin/nextpnr-ecp5
+ECP5_DEV   ?= 25k
+ECP5_PKG   ?= CABGA381
+ECP5_SPEED ?= 6
+FREQ       ?= 50
+PNR_SEEDS  ?= 8
+
+SYN_DIR     = build/syn
+SYN_RTL     = $(filter-out rtl/rv_imem.sv rtl/rv_dmem.sv rtl/rv_soc.sv,$(RTL))
+CELLS_SIM   = $(OSS_CAD)/share/yosys/ecp5/cells_sim.v
+
+.PHONY: syn pnr gatesim
+
+syn: $(SYN_DIR)/rv_core_fpga.json
+$(SYN_DIR)/rv_core_fpga.json: $(SYN_RTL) syn/rv_core_fpga.sv
+	@mkdir -p $(SYN_DIR)
+	$(YOSYS) -m slang -q -l $(SYN_DIR)/yosys.log \
+	  -p "read_slang $(SYN_RTL) syn/rv_core_fpga.sv --top rv_core_fpga" \
+	  -p "synth_ecp5 -top rv_core_fpga -json $@" \
+	  -p "tee -q -o $(SYN_DIR)/cells.txt stat"
+	@sed -n '/cells$$/,/^ *$$/p' $(SYN_DIR)/cells.txt
+
+pnr: $(SYN_DIR)/rv_core_fpga.json
+	syn/pnr_sweep.sh $(NEXTPNR) $< $(SYN_DIR) $(ECP5_DEV) $(ECP5_PKG) $(ECP5_SPEED) $(FREQ) $(PNR_SEEDS)
+
+# rv_core with all ports (the trace port drives the comparison), mapped to
+# ECP5 cells and written back out as Verilog for simulation
+$(SYN_DIR)/rv_core_ecp5.v: $(SYN_RTL)
+	@mkdir -p $(SYN_DIR)
+	$(YOSYS) -m slang -q -l $(SYN_DIR)/yosys_gate.log \
+	  -p "read_slang $(SYN_RTL) --top rv_core" \
+	  -p "synth_ecp5 -top rv_core" \
+	  -p "write_verilog -noattr $@"
+
+gatesim: $(SYN_DIR)/rv_core_ecp5.v
+	python3 sw/regress.py --sim icarus --gate $< --gate-lib $(CELLS_SIM) --random $(RANDOM)

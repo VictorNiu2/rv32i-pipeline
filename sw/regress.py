@@ -7,6 +7,7 @@ additionally report a0 == 0 (self-check PASS).
 
     python3 sw/regress.py                      # directed tests, icarus
     python3 sw/regress.py --sim verilator --random 200
+    python3 sw/regress.py --gate build/syn/rv_core_ecp5.v --gate-lib <cells_sim.v>
 """
 import argparse
 import glob
@@ -30,10 +31,17 @@ RTL = ['rv_pkg.sv', 'rv_alu.sv', 'rv_regfile.sv', 'rv_decoder.sv', 'rv_forward_u
 SOURCES = [os.path.join('rtl', f) for f in RTL] + [os.path.join('tb', 'tb_rv_soc.sv')]
 
 
-def build(sim, bdir):
+def gate_sources(netlist, cell_lib):
+    """rv_core replaced by a synthesized netlist; memories and SoC stay RTL."""
+    soc = [os.path.join('rtl', f) for f in ('rv_imem.sv', 'rv_dmem.sv', 'rv_soc.sv')]
+    return [cell_lib, netlist] + soc + [os.path.join('tb', 'tb_rv_soc.sv')]
+
+
+def build(sim, bdir, sources=SOURCES, defines=(), incdirs=()):
     if sim == 'icarus':
         out = os.path.relpath(os.path.join(bdir, 'sim.vvp'), ROOT)
-        cmd = ['iverilog', '-g2012', '-o', out] + SOURCES
+        cmd = (['iverilog', '-g2012', '-o', out] + [f'-D{d}' for d in defines] +
+               [f'-I{d}' for d in incdirs] + sources)
         run_cmd = ['vvp', '-n', os.path.join(ROOT, out)]
     else:
         mdir = os.path.join(bdir, 'obj_dir')
@@ -42,7 +50,7 @@ def build(sim, bdir):
             mdir = os.path.join(tempfile.gettempdir(), f'rv5_obj_dir_{tag}')
         cmd = ['verilator', '--binary', '--timing', '-j', '0', '-Wno-fatal', '-Wno-lint',
                '-Wno-style', '-Wno-TIMESCALEMOD', '--top-module', 'tb_rv_soc',
-               '-Mdir', mdir] + SOURCES
+               '-Mdir', mdir] + [f'-D{d}' for d in defines] + sources
         run_cmd = [os.path.join(mdir, 'Vtb_rv_soc')]
     r = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT)
     errs = [l for l in (r.stdout + r.stderr).splitlines()
@@ -95,12 +103,24 @@ def main():
     ap.add_argument('--seed', type=int, default=1, help='first random seed')
     ap.add_argument('--length', type=int, default=200, help='random body length')
     ap.add_argument('--only', help='run only tests whose name contains this')
+    ap.add_argument('--gate', metavar='NETLIST',
+                    help='simulate this synthesized rv_core netlist instead of the RTL (icarus)')
+    ap.add_argument('--gate-lib', metavar='CELLS_SIM',
+                    help="simulation models of the netlist's cells (e.g. Yosys ecp5/cells_sim.v)")
     args = ap.parse_args()
 
-    bdir = os.path.join(ROOT, 'build', args.sim)
+    if args.gate and (args.sim != 'icarus' or not args.gate_lib):
+        sys.exit('--gate needs --sim icarus and --gate-lib')
+    bdir = os.path.join(ROOT, 'build', args.sim + ('-gate' if args.gate else ''))
     os.makedirs(bdir, exist_ok=True)
     print(f'building with {args.sim} ...')
-    run_cmd = build(args.sim, bdir)
+    if args.gate:
+        print(f'gate-level: {os.path.relpath(args.gate, ROOT)}')
+        lib = os.path.abspath(args.gate_lib)
+        run_cmd = build(args.sim, bdir, gate_sources(os.path.abspath(args.gate), lib),
+                        ['GATE_SIM'], [os.path.dirname(lib)])  # cell models `include helpers
+    else:
+        run_cmd = build(args.sim, bdir)
 
     tests = []
     for path in sorted(glob.glob(os.path.join(ROOT, 'tests', '*.S'))):
