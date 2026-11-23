@@ -3,8 +3,9 @@
 A classic in-order IF / ID / EX / MEM / WB pipeline implementing the full
 RV32I base ISA, with forwarding, load-use stalls, and branch flushing.
 It is verified two ways: a lightweight flow (Python assembler, golden-model ISS,
-random hazard tests, trace diff) and a UVM environment with a lock-step
-SystemVerilog reference model, constrained-random programs, and functional
+random hazard tests, trace diff) and a UVM environment with two lock-step
+reference models (a SystemVerilog ISS and Spike, the official RISC-V
+simulator, over DPI-C), constrained-random programs, and functional
 coverage. No RISC-V GCC toolchain is needed.
 
 ## Pipeline
@@ -93,8 +94,11 @@ rv_uvm_pkg.sv        memory map, includes the classes below
   rv_imem_agent      reactive responder: instruction fetch
   rv_dmem_agent      reactive responder (reads + byte-enable writes) + bus monitor
   rv_commit_agent    passive: retirement monitor + pipeline-probe monitor
-  rv_iss             SystemVerilog reference model (lock-step)
-  rv_scoreboard      retirement compare + data-bus compare
+  rv_ref_model       what the scoreboard needs from a reference model
+  rv_iss             SystemVerilog reference model
+  rv_spike_ref       Spike as a reference model (DPI-C imports; built with Spike only)
+  rv_scoreboard      retirement compare + data-bus compare, against every model
+cosim/rv_spike_dpi.cc  C++ bridge: one Spike hart, the rv_soc memory map, step(1) per call
   rv_coverage        127 functional bins (below), illegal bins as invariants
   rv_env             wires it together
   rv_gen             constrained-random program generator (cfg / instr / program)
@@ -121,8 +125,9 @@ memory model:
 
 **Checking.** Three independent checks:
 
-1. **Retirement compare.** The scoreboard steps `rv_iss` on every retired
-   instruction. PC, encoding, register write and store must match exactly.
+1. **Retirement compare.** The scoreboard steps `rv_iss` and Spike on every
+   retired instruction. PC, encoding, register write and store must match
+   exactly, for each model.
 2. **Bus compare.** Every retired load or store must match the oldest
    unclaimed data-bus access: address, byte enables, and the data on the
    enabled lanes. No bus access may be left over at the end, so a squashed
@@ -161,7 +166,50 @@ make uvm-regress NSEEDS=25                      # 4 random tests x 25 seeds + 5 
 ```
 
 Other plusargs: `+NUM_INSTR=<n>`, `+MAX_CYCLES=<n>`, `+SHOW_PROGRAM` (print the
-generated program with disassembly).
+generated program with disassembly), `+REF=iss|spike|both`, `+SPIKE_LOG=<file>`.
+
+### Spike co-simulation
+
+`rv_iss` was written alongside the RTL, so a misreading of the spec would
+be in both and go unnoticed. Spike, the RISC-V reference simulator, closes that
+gap. It is linked into the simulator and stepped in lock-step through DPI-C:
+
+1. On the first retired instruction, `rv_spike_ref` calls `rv_spike_init()`,
+   which creates an RV32I machine-mode Spike hart at PC 0 with the `rv_soc`
+   memory map. It then copies the program in with `rv_spike_write_word()`.
+2. For every instruction the DUT retires, the scoreboard calls
+   `rv_spike_step()`. That runs `processor_t::step(1)` and returns the PC,
+   encoding, register write and memory access from Spike's commit log, which
+   are compared exactly like `rv_iss`'s prediction.
+3. `ecall`/`ebreak` are reported as a halt and not executed, because Spike
+   would trap to `mtvec`. Any other trap (for example a load outside RAM) is
+   an error.
+
+Report IDs name the model: `SCB_ISS` / `SCB_SPIKE` for retirement mismatches,
+`BUS_ISS` / `BUS_SPIKE` for bus mismatches. `+REF=` picks the models (default
+`both`). The Makefile turns co-sim on when it finds Spike under `SPIKE_HOME`
+(default `~/eda/spike`); `make uvm SPIKE=0` builds without it.
+
+**Results.** `make uvm-regress NSEEDS=25`: 105/105 runs pass with coverage
+127/127, and 47,389 retired instructions were each checked against both
+models. To show what Spike adds, the same misreading (LH zero-extends) was
+put into both the RTL and `rv_iss`. The ISS raised no errors, because it
+agreed with the broken RTL. Spike failed all 12 random runs (`SCB_SPIKE`,
+`BUS_SPIKE`).
+
+**Building Spike** (tested at riscv-isa-sim commit `7d1ee24`; needs `brew install dtc`):
+
+```bash
+git clone https://github.com/riscv-software-src/riscv-isa-sim.git ~/eda/riscv-isa-sim
+cd ~/eda/riscv-isa-sim && git submodule update --init
+mkdir build && cd build
+CFLAGS="-O2 -g0" CXXFLAGS="-O2 -g0" ../configure --prefix=$HOME/eda/spike \
+    --with-boost=no --with-boost-asio=no --with-boost-regex=no
+make -j && make install
+```
+
+Building without debug info (`-g0`) keeps the build directory near 300 MB
+instead of over 1.3 GB.
 
 ### Functional coverage (127 bins)
 
@@ -189,7 +237,8 @@ Each of these bugs was put into a copy of the RTL and run through
 `make uvm-regress NSEEDS=5` (20 random runs + 5 directed programs). All 12
 are caught. The checks that fired are listed by error ID: `SCB` is the
 retirement compare, `SCB_BUS` the bus compare, `COV_ILLEGAL` an illegal
-coverage bin, and `SVA:` an interface assertion.
+coverage bin, and `SVA:` an interface assertion. These runs predate Spike
+co-sim; `SCB` and `SCB_BUS` are now `SCB_ISS` and `BUS_ISS`.
 
 | Injected bug | Failing runs | Caught by |
 |---|---:|---|

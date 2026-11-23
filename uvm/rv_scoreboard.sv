@@ -1,11 +1,15 @@
-// Lock-step comparison against the reference model.
+// Lock-step comparison against one or more reference models.
 //
-// Every retired instruction steps the ISS once; PC, encoding, register write
-// and store must match exactly. Independently, every retired load/store must
-// match the oldest unclaimed data-bus access (address, byte enables, enabled
-// write lanes), and no bus access may be left over at the end. That second
-// check catches wrong-path stores that reach memory even when the commit
-// stream looks right.
+// Every retired instruction steps each model once; PC, encoding, register
+// write and store must match exactly. Independently, every retired load/store
+// must match the oldest unclaimed data-bus access (address, byte enables,
+// enabled write lanes), and no bus access may be left over at the end. That
+// second check catches wrong-path stores that reach memory even when the
+// commit stream looks right.
+//
+// Models: +REF=both (default when built with Spike), +REF=iss, +REF=spike.
+// Report IDs carry the model: SCB_ISS / SCB_SPIKE for retirement mismatches,
+// BUS_ISS / BUS_SPIKE for bus mismatches, SCB for DUT-side problems.
 class rv_scoreboard extends uvm_scoreboard;
 
   `uvm_component_utils(rv_scoreboard)
@@ -13,7 +17,8 @@ class rv_scoreboard extends uvm_scoreboard;
   uvm_analysis_imp_commit #(rv_commit_item, rv_scoreboard) commit_imp;
   uvm_analysis_imp_dmem   #(rv_dmem_item,   rv_scoreboard) dmem_imp;
 
-  rv_iss iss;
+  rv_iss       iss;        // always built; compared unless +REF=spike
+  rv_ref_model refs[$];    // the models compared against the DUT
 
   protected rv_dmem_item bus_q[$];
   int unsigned           num_retired;
@@ -25,10 +30,44 @@ class rv_scoreboard extends uvm_scoreboard;
   endfunction
 
   virtual function void build_phase(uvm_phase phase);
+    string sel;
     super.build_phase(phase);
     commit_imp = new("commit_imp", this);
     dmem_imp   = new("dmem_imp", this);
     iss        = rv_iss::type_id::create("iss");
+
+`ifdef RV_SPIKE
+    sel = "both";
+`else
+    sel = "iss";
+`endif
+    void'($value$plusargs("REF=%s", sel));
+    if (sel == "iss" || sel == "both") refs.push_back(iss);
+    if (sel == "spike" || sel == "both") begin
+`ifdef RV_SPIKE
+      rv_spike_ref spike = rv_spike_ref::type_id::create("spike");
+      refs.push_back(spike);
+`else
+      `uvm_fatal("SCB", "+REF=spike needs a build with Spike (see SPIKE_HOME in the Makefile)")
+`endif
+    end
+    if (refs.size() == 0) `uvm_fatal("SCB", {"unknown +REF=", sel, " (iss, spike or both)"})
+  endfunction
+
+  function void set_imem(rv_mem_model imem);
+    foreach (refs[i]) refs[i].imem = imem;
+    iss.imem = imem;
+  endfunction
+
+  // Architectural register value after the last retired instruction.
+  function bit [31:0] get_reg(int unsigned r);
+    return refs[0].get_reg(r);
+  endfunction
+
+  function string ref_names();
+    string s = "";
+    foreach (refs[i]) s = {s, i ? "+" : "", refs[i].tag()};
+    return s;
   endfunction
 
   function void write_dmem(rv_dmem_item t);
@@ -36,26 +75,56 @@ class rv_scoreboard extends uvm_scoreboard;
   endfunction
 
   function void write_commit(rv_commit_item t);
-    rv_commit_item exp;
+    rv_op_e      op  = rv_decode(t.instr);
+    rv_dmem_item bus = null;
 
-    if (iss.halted) begin
-      `uvm_error("SCB", {"retired after the program halted: ", t.convert2string()})
+    num_retired++;
+    if (rv_is_load(op) || rv_is_store(op)) begin
+      if (bus_q.size() != 0) begin
+        bus = bus_q.pop_front();
+      end else begin
+        num_mismatches++;
+        `uvm_error("SCB", {"load/store retired without a data-memory access: ", t.convert2string()})
+      end
+    end
+
+    foreach (refs[i]) check_against(refs[i], t, bus);
+  endfunction
+
+  protected function void check_against(rv_ref_model r, rv_commit_item t, rv_dmem_item bus);
+    string         id = {"SCB_", r.tag()};
+    rv_commit_item exp;
+    bit [31:0]     lanes;
+
+    if (r.halted) begin
+      num_mismatches++;
+      `uvm_error(id, {"retired after the reference model halted: ", t.convert2string()})
       return;
     end
 
-    exp = iss.step();
-    num_retired++;
-    if (iss.error != "") `uvm_error("ISS", iss.error)
+    exp = r.step();
+    if (r.error != "") `uvm_error(id, r.error)
 
     if (!same(t, exp)) begin
       num_mismatches++;
-      `uvm_error("SCB", $sformatf("mismatch at retired instruction #%0d\n  expected: %s\n  actual  : %s",
-                                  num_retired - 1, exp.convert2string(), t.convert2string()))
+      `uvm_error(id, $sformatf("mismatch at retired instruction #%0d\n  expected: %s\n  actual  : %s",
+                               num_retired - 1, exp.convert2string(), t.convert2string()))
     end else begin
-      `uvm_info("SCB", t.convert2string(), UVM_HIGH)
+      `uvm_info(id, t.convert2string(), UVM_HIGH)
     end
 
-    check_bus(t);
+    if (!r.acc_valid || bus == null) return;
+    for (int i = 0; i < 4; i++) lanes[8*i +: 8] = {8{r.acc_be[i]}};
+    if (bus.we != r.acc_we || bus.addr != r.acc_addr ||
+        (r.acc_we && (bus.be != r.acc_be || (bus.wdata & lanes) != (r.acc_wdata & lanes)))) begin
+      num_mismatches++;
+      `uvm_error({"BUS_", r.tag()},
+                 $sformatf("bus access mismatch for %s\n  expected: %s addr=%08h be=%b wdata=%08h\n  actual  : %s",
+                           t.convert2string(), r.acc_we ? "WR" : "RD", r.acc_addr, r.acc_be,
+                           r.acc_wdata, bus.convert2string()))
+    end else begin
+      num_bus_checked++;
+    end
   endfunction
 
   protected function bit same(rv_commit_item a, rv_commit_item e);
@@ -67,45 +136,26 @@ class rv_scoreboard extends uvm_scoreboard;
     return 1;
   endfunction
 
-  protected function void check_bus(rv_commit_item t);
-    rv_dmem_item b;
-    bit [31:0]   lanes;
-
-    if (!iss.acc_valid) return;
-    if (bus_q.size() == 0) begin
-      num_mismatches++;
-      `uvm_error("SCB_BUS", {"load/store retired without a data-memory access: ", t.convert2string()})
-      return;
-    end
-
-    b = bus_q.pop_front();
-    for (int i = 0; i < 4; i++) lanes[8*i +: 8] = {8{iss.acc_be[i]}};
-
-    if (b.we != iss.acc_we || b.addr != iss.acc_addr ||
-        (iss.acc_we && (b.be != iss.acc_be || (b.wdata & lanes) != (iss.acc_wdata & lanes)))) begin
-      num_mismatches++;
-      `uvm_error("SCB_BUS", $sformatf("bus access mismatch for %s\n  expected: %s addr=%08h be=%b wdata=%08h\n  actual  : %s",
-                 t.convert2string(), iss.acc_we ? "WR" : "RD", iss.acc_addr, iss.acc_be,
-                 iss.acc_wdata, b.convert2string()))
-    end else begin
-      num_bus_checked++;
-    end
-  endfunction
-
   virtual function void check_phase(uvm_phase phase);
     super.check_phase(phase);
-    if (num_retired == 0)
-      `uvm_error("SCB", "no instructions retired")
-    else if (!iss.halted)
-      `uvm_error("SCB", $sformatf("reference model did not reach ECALL/EBREAK (next pc %08h)", iss.pc))
+    if (num_retired == 0) `uvm_error("SCB", "no instructions retired")
+    else
+      foreach (refs[i])
+        if (!refs[i].halted)
+          `uvm_error({"SCB_", refs[i].tag()}, "reference model did not reach ECALL/EBREAK")
     foreach (bus_q[i])
-      `uvm_error("SCB_BUS", {"data-memory access by an instruction that never retired: ",
-                             bus_q[i].convert2string()})
+      `uvm_error("SCB", {"data-memory access by an instruction that never retired: ",
+                         bus_q[i].convert2string()})
   endfunction
 
   virtual function void report_phase(uvm_phase phase);
-    `uvm_info("SCB", $sformatf("retired %0d instructions, %0d bus accesses checked, %0d mismatches",
-                               num_retired, num_bus_checked, num_mismatches), UVM_NONE)
+    `uvm_info("SCB", $sformatf("retired %0d instructions checked against %s, %0d bus checks, %0d mismatches",
+                               num_retired, ref_names(), num_bus_checked, num_mismatches), UVM_NONE)
+  endfunction
+
+  virtual function void final_phase(uvm_phase phase);
+    super.final_phase(phase);
+    foreach (refs[i]) refs[i].finish();
   endfunction
 
 endclass

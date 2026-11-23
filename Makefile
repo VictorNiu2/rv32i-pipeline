@@ -37,6 +37,8 @@ clean:
 #   make uvm UVM_TEST=rv_hex_test HEX_TEST=branches
 #   make uvm WAVES=1 VERBOSITY=UVM_HIGH       waves.fst + every retirement
 #   make uvm-regress NSEEDS=50                all tests x seeds + merged coverage
+#   make uvm REF=spike                        compare against Spike only
+#   make uvm SPIKE=0                          build without Spike co-simulation
 # -----------------------------------------------------------------------------
 UVM_HOME   ?= $(HOME)/eda/uvm-verilator
 MACOS_SHIM ?= $(HOME)/eda/macos-shim
@@ -48,15 +50,25 @@ SEED       ?= 1
 VERBOSITY  ?= UVM_LOW
 WAVES      ?= 0
 NSEEDS     ?= 20
+REF        ?=
+
+# Spike co-simulation: on when Spike is installed under SPIKE_HOME
+SPIKE_HOME ?= $(HOME)/eda/spike
+ifneq ($(wildcard $(SPIKE_HOME)/lib/libriscv.so),)
+SPIKE      ?= 1
+else
+SPIKE      ?= 0
+endif
 
 UVM_TESTS  = rv_random_test rv_hazard_test rv_branch_test rv_mem_test
 HEX_TESTS  = $(basename $(notdir $(wildcard tests/*.S)))
 
 # GNU make (used by Verilator) cannot build in a directory whose path has spaces
+# (one object directory per SPIKE setting, so switching it rebuilds)
 ifeq ($(words $(CURDIR)),1)
-UVM_OBJ    ?= build/uvm_obj
+UVM_OBJ    ?= build/uvm_obj_spike$(SPIKE)
 else
-UVM_OBJ    ?= /tmp/rv5_uvm_obj_$(shell echo "$(CURDIR)" | shasum | cut -c1-8)
+UVM_OBJ    ?= /tmp/rv5_uvm_obj_$(shell echo "$(CURDIR)" | shasum | cut -c1-8)_spike$(SPIKE)
 endif
 UVM_SIM    = $(UVM_OBJ)/sim
 
@@ -70,6 +82,11 @@ UVM_VFLAGS = --binary --timing --vpi --assert -j 0 \
              --top-module tb_top -Mdir $(UVM_OBJ) -o sim
 
 UVM_SRCS   = $(UVM_HOME)/src/uvm_pkg.sv $(UVM_HOME)/src/dpi/uvm_dpi.cc
+ifeq ($(SPIKE),1)
+UVM_SRCS   += $(CURDIR)/uvm/cosim/rv_spike_dpi.cc
+UVM_VFLAGS += +define+RV_SPIKE -CFLAGS "-I$(SPIKE_HOME)/include" \
+              -LDFLAGS "-L$(SPIKE_HOME)/lib -Wl,-rpath,$(SPIKE_HOME)/lib -lriscv"
+endif
 UVM_TB     = uvm/rv_if.sv uvm/rv_uvm_pkg.sv uvm/tb_top.sv
 
 UVM_RUNFLAGS = +UVM_TESTNAME=$(UVM_TEST) +UVM_VERBOSITY=$(VERBOSITY) +UVM_NO_RELNOTES \
@@ -80,11 +97,15 @@ endif
 ifeq ($(WAVES),1)
 UVM_RUNFLAGS += +WAVES
 endif
+ifneq ($(REF),)
+UVM_RUNFLAGS += +REF=$(REF)
+endif
 
 .PHONY: uvm uvm-build uvm-regress uvm-cov hex
 
 uvm-build: $(UVM_SIM)
-$(UVM_SIM): $(RTL) $(wildcard uvm/*.sv)
+$(UVM_SIM): $(RTL) $(wildcard uvm/*.sv uvm/cosim/*.cc)
+	@mkdir -p $(UVM_OBJ)
 	verilator $(UVM_VFLAGS) $(UVM_SRCS) $(RTL) $(UVM_TB)
 
 hex:

@@ -15,8 +15,9 @@
 //            │  pipe_mon ◀──┼──┼──┼─────┼──────────────┘
 //            └──────────────┘  │  │     │
 //          ┌───────────────────▼──▼──┐  │      ┌──────────┐
-//          │ scoreboard (rv_iss) ◀───┼──┘      │ coverage │◀── commit, pipe
-//          └─────────────────────────┘         └──────────┘
+//          │ scoreboard: rv_iss,  ◀──┼──┘      │ coverage │◀── commit, pipe
+//          │   Spike (DPI-C)         │         └──────────┘
+//          └─────────────────────────┘
 class rv_env extends uvm_env;
 
   `uvm_component_utils(rv_env)
@@ -52,7 +53,7 @@ class rv_env extends uvm_env;
     super.connect_phase(phase);
     imem_agt.responder.mem = imem;
     dmem_agt.responder.mem = dmem;
-    scb.iss.imem           = imem;
+    scb.set_imem(imem);
 
     commit_agt.commit_mon.ap.connect(scb.commit_imp);
     commit_agt.commit_mon.ap.connect(cov.commit_imp);

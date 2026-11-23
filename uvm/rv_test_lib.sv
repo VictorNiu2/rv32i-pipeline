@@ -8,6 +8,7 @@
 //
 // Common plusargs: +MAX_CYCLES=<n>  +NUM_INSTR=<n> (random tests)
 //                  +SHOW_PROGRAM (print the generated program)
+//                  +REF=iss|spike|both  +SPIKE_LOG=<file>  (see rv_scoreboard)
 
 class rv_base_test extends uvm_test;
 
@@ -94,7 +95,7 @@ class rv_hex_test extends rv_base_test;
 
   // Directed programs end with a0 = 0 on success, a0 = failing test number otherwise.
   virtual function void check_result();
-    bit [31:0] a0 = env.scb.iss.x[10];
+    bit [31:0] a0 = env.scb.get_reg(10);
     if (!$test$plusargs("NO_SELFCHECK") && a0 != 0)
       `uvm_error("SELFCHECK", $sformatf("program reported failure of its test %0d (a0)", a0))
   endfunction

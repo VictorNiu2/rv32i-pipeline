@@ -1,24 +1,13 @@
-// Instruction-set reference model. step() executes one instruction and returns
-// the retirement the DUT must produce; acc_* describe the data-bus access the
-// instruction must make, in the bus encoding rv_core uses (byte enables plus
-// data replicated across lanes).
-class rv_iss extends uvm_object;
+// SystemVerilog instruction-set reference model. Written alongside the RTL,
+// so it shares the RTL author's reading of the spec; rv_spike_ref is the
+// independent check. Keeps its own copy of data memory.
+class rv_iss extends rv_ref_model;
 
   `uvm_object_utils(rv_iss)
 
   bit [31:0]   x[32];
   bit [31:0]   pc;
-  bit          halted;
-  string       error;      // set when the program breaks the memory map
-
-  rv_mem_model imem;       // shared with the instruction responder
   rv_mem_model dmem;       // private copy of data memory
-
-  bit          acc_valid;
-  bit          acc_we;
-  bit [31:0]   acc_addr;
-  bit [3:0]    acc_be;
-  bit [31:0]   acc_wdata;
 
   function new(string name = "rv_iss");
     super.new(name);
@@ -46,7 +35,15 @@ class rv_iss extends uvm_object;
     return 1;
   endfunction
 
-  function rv_commit_item step();
+  virtual function string tag();
+    return "ISS";
+  endfunction
+
+  virtual function bit [31:0] get_reg(int unsigned r);
+    return x[r];
+  endfunction
+
+  virtual function rv_commit_item step();
     rv_commit_item t   = rv_commit_item::type_id::create("expected");
     bit [31:0]     w   = imem.read(pc);
     rv_op_e        op  = rv_decode(w);
@@ -89,23 +86,14 @@ class rv_iss extends uvm_object;
           I_LHU:   res = {16'b0, word[15:0]};
           default: res = word;
         endcase
-        acc_valid = 1'b1;
-        acc_we    = 1'b0;
-        acc_addr  = addr;
+        set_load_access(addr);
       end
     end else if (rv_is_store(op)) begin
       size = rv_mem_size(op);
       addr = a + imm;
       if (data_ok(addr, size)) begin
-        case (size)
-          1:       begin acc_be = 4'b0001 << addr[1:0]; acc_wdata = {4{b[7:0]}};  end
-          2:       begin acc_be = 4'b0011 << addr[1:0]; acc_wdata = {2{b[15:0]}}; end
-          default: begin acc_be = 4'b1111;              acc_wdata = b;            end
-        endcase
+        set_store_access(addr, size, b);
         dmem.write(addr, acc_wdata, acc_be);
-        acc_valid = 1'b1;
-        acc_we    = 1'b1;
-        acc_addr  = addr;
       end
       t.mem_we   = 1'b1;
       t.mem_addr = addr;
