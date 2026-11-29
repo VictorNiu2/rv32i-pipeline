@@ -1,3 +1,9 @@
+// -----------------------------------------------------------------------------
+// tb_top.sv - UVM top: clock, reset, rv_core (the DUT) and its interfaces
+//
+// rv_core is instantiated without memories; the imem/dmem agents respond on
+// imem_if/dmem_if. pipe_if carries white-box probes used only for coverage.
+// -----------------------------------------------------------------------------
 module tb_top;
 
   import uvm_pkg::*;
@@ -68,6 +74,7 @@ module tb_top;
   initial begin
     uvm_config_db#(virtual rv_imem_if)::set(null, "uvm_test_top.*", "imem_vif", imem_if);
     uvm_config_db#(virtual rv_dmem_if)::set(null, "uvm_test_top.*", "dmem_vif", dmem_if);
+    // "uvm_test_top*" (no dot): the test itself also waits on commit_if.halted
     uvm_config_db#(virtual rv_commit_if)::set(null, "uvm_test_top*", "commit_vif", commit_if);
     uvm_config_db#(virtual rv_pipe_if)::set(null, "uvm_test_top.*", "pipe_vif", pipe_if);
     uvm_root::get().set_timeout(20ms, 1);

@@ -2,9 +2,9 @@
 // rv_soc.sv - core + Harvard instruction/data memories
 // -----------------------------------------------------------------------------
 module rv_soc #(
-  parameter int    IMEM_WORDS = 4096,   // 16 KiB at 0x0000_0000
-  parameter int    DMEM_WORDS = 4096,   // 16 KiB at 0x0001_0000
-  parameter        IMEM_INIT  = ""  // optional $readmemh file
+  parameter int    IMEM_WORDS = 4096,  // 16 KiB at 0x0000_0000
+  parameter int    DMEM_WORDS = 4096,  // 16 KiB at 0x0001_0000
+  parameter        IMEM_INIT  = ""     // optional $readmemh file
 ) (
   input  logic clk,
   input  logic rst,

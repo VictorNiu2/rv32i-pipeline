@@ -1,12 +1,34 @@
-SIM    ?= icarus      # icarus | verilator
+# RV32I 5-stage pipeline: simulation, UVM verification and FPGA synthesis.
+# Run `make help` for the list of targets.
+
+# SIM: simulator for `make test` (icarus or verilator)
+# RANDOM: number of random programs in `make test`
+# TEST: directed test for `make wave` (tests/<TEST>.S)
+SIM    ?= icarus
 RANDOM ?= 20
 TEST   ?= hazards
+
+.DEFAULT_GOAL := test
 
 RTL = rtl/rv_pkg.sv rtl/rv_alu.sv rtl/rv_regfile.sv rtl/rv_decoder.sv \
       rtl/rv_forward_unit.sv rtl/rv_hazard_unit.sv rtl/rv_branch_unit.sv \
       rtl/rv_core.sv rtl/rv_imem.sv rtl/rv_dmem.sv rtl/rv_soc.sv
 
-.PHONY: test regress lint wave clean
+.PHONY: help test regress lint wave clean
+
+help:
+	@echo "Quick flow (Python ISS, Icarus or Verilator)"
+	@echo "  make test [SIM=verilator] [RANDOM=n]  directed + random programs vs the ISS"
+	@echo "  make regress                         Verilator, 500 random programs"
+	@echo "  make wave TEST=branches              one directed test with build/wave/wave.vcd"
+	@echo "  make lint                            verilator -Wall on the RTL"
+	@echo "UVM flow (Verilator + UVM, Spike optional; see docs/verification.md)"
+	@echo "  make uvm [UVM_TEST=..] [SEED=n]      one UVM test"
+	@echo "  make uvm-regress [NSEEDS=n]          all UVM tests x seeds + merged coverage"
+	@echo "  make uvm-cov                         re-print coverage of the last regression"
+	@echo "FPGA flow (OSS CAD Suite; see docs/fpga.md)"
+	@echo "  make syn | pnr | gatesim             synthesize, place and route, gate-level sim"
+	@echo "  make clean                           remove build/, logs/, cov/"
 
 # Directed tests + RANDOM random tests, each compared against the ISS
 test:
@@ -27,10 +49,10 @@ wave:
 	@echo "waves: build/wave/wave.vcd   trace: build/wave/$(TEST).trace"
 
 clean:
-	rm -rf build
+	rm -rf build logs cov
 
 # -----------------------------------------------------------------------------
-# UVM testbench (Verilator + UVM 1800.2, same setup as ~/eda/axi_lite_uvm)
+# UVM testbench (Verilator + UVM 1800.2); see docs/verification.md
 #
 #   make uvm                                  rv_random_test, seed 1
 #   make uvm UVM_TEST=rv_hazard_test SEED=7   any test, any seed

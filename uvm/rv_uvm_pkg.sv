@@ -1,3 +1,9 @@
+// -----------------------------------------------------------------------------
+// rv_uvm_pkg.sv - UVM environment for rv_core
+//
+// Memory map constants shared by the agents and reference models, then every
+// class of the environment in dependency order. See docs/verification.md.
+// -----------------------------------------------------------------------------
 package rv_uvm_pkg;
 
   import uvm_pkg::*;
